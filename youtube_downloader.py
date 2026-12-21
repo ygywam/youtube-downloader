@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import yt_dlp
 from updater import check_for_updates_async
 
 # 앱 버전 및 GitHub 배포 저장소 (자동 업데이트 확인용)
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "ygywam/youtube-downloader"
 
 COLORS = {
@@ -323,7 +324,57 @@ def check_cancel_hook(d):
         raise yt_dlp.utils.DownloadError("사용자에 의해 작업이 취소되었습니다.")
 
 
-def build_ydl_opts(save_path, mode, logger, progress_hooks, js_runtimes=None, url=""):
+def _is_partial_or_unmerged(filepath):
+    """다운로드 실패·취소로 남은 임시/미병합 스트림 파일(.f398.mp4, .part, .ytdl 등)인지 판별."""
+    name = os.path.basename(filepath).lower()
+    if name.endswith((".part", ".ytdl", ".__ppt_tmp__.mp4")):
+        return True
+    if re.search(r"\.f\d+\.[^.]+$", name):
+        return True
+    return False
+
+
+def _cleanup_partial_files(tracked_files):
+    """추적된 파일 중 미병합/임시 파일(.fXXX.mp4, .part, .ytdl 등)만 안전하게 삭제."""
+    candidates = set()
+    for fp in tracked_files:
+        if not fp:
+            continue
+        candidates.add(fp)
+        candidates.add(fp + ".part")
+        candidates.add(fp + ".ytdl")
+        stem, _ext = os.path.splitext(fp)
+        candidates.add(f"{stem}.__ppt_tmp__.mp4")
+
+    removed = []
+    for path in candidates:
+        if _is_partial_or_unmerged(path) and os.path.isfile(path):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+    return removed
+
+
+def _should_retry_with_default(error_text):
+    text = str(error_text or "")
+    return (
+        "HTTP Error 403" in text
+        or "403: Forbidden" in text
+        or "Requested format is not available" in text
+    )
+
+
+def build_ydl_opts(
+    save_path,
+    mode,
+    logger,
+    progress_hooks,
+    js_runtimes=None,
+    url="",
+    player_clients=("visionos",),
+):
     """모드별 yt-dlp 옵션 딕셔너리와 성공 시 안내 메시지를 생성."""
     ffmpeg_dir = resolve_ffmpeg_dir()
     is_playlist = "/playlist" in (url or "").lower()
@@ -346,6 +397,11 @@ def build_ydl_opts(save_path, mode, logger, progress_hooks, js_runtimes=None, ur
         "ignoreerrors": is_playlist,
         "remote_components": ["ejs:github"],
     }
+
+    if player_clients:
+        ydl_opts["extractor_args"] = {
+            "youtube": {"player_client": list(player_clients)}
+        }
 
     if ffmpeg_dir:
         ydl_opts["ffmpeg_location"] = ffmpeg_dir
@@ -445,67 +501,105 @@ def stop_download():
 
 
 def run_download(url, save_path, mode, js_runtimes=None):
-    logger = MyLogger()
-    progress_state = {"finished_count": 0}
+    # 기본은 visionos(tv_samsung 403/소리 누락 오류 회피), 실패 시 기본 클라이언트(None)로 1회 자동 재시도
+    client_attempts = [("visionos",), None]
+    last_error_msg = None
 
-    def track_progress_hook(d):
-        check_cancel_hook(d)
-        if d.get("status") == "finished":
-            progress_state["finished_count"] += 1
+    for attempt_idx, player_clients in enumerate(client_attempts):
+        logger = MyLogger()
+        progress_state = {"finished_count": 0}
+        tracked_files = set()
 
-    ydl_opts, final_msg = build_ydl_opts(
-        save_path=save_path,
-        mode=mode,
-        logger=logger,
-        progress_hooks=[track_progress_hook],
-        js_runtimes=js_runtimes,
-        url=url,
-    )
+        def track_progress_hook(d):
+            check_cancel_hook(d)
+            for key in ("filename", "tmpfilename"):
+                fp = d.get(key)
+                if fp:
+                    tracked_files.add(fp)
+            if d.get("status") == "finished":
+                progress_state["finished_count"] += 1
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            if mode == 4:
-                ydl.add_post_processor(
-                    LegacyPptPostProcessor(
-                        ffmpeg_dir=ydl_opts.get("ffmpeg_location"),
-                        logger=logger,
-                    ),
-                    when="post_process",
+        ydl_opts, final_msg = build_ydl_opts(
+            save_path=save_path,
+            mode=mode,
+            logger=logger,
+            progress_hooks=[track_progress_hook],
+            js_runtimes=js_runtimes,
+            url=url,
+            player_clients=player_clients,
+        )
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                if mode == 4:
+                    ydl.add_post_processor(
+                        LegacyPptPostProcessor(
+                            ffmpeg_dir=ydl_opts.get("ffmpeg_location"),
+                            logger=logger,
+                        ),
+                        when="post_process",
+                    )
+                ret_code = ydl.download([url])
+
+            finished_count = progress_state["finished_count"]
+            if is_cancelled:
+                _cleanup_partial_files(tracked_files)
+                root.after(0, lambda: finish_download(False, "작업이 중지되었습니다."))
+                return
+
+            if ret_code != 0 or (logger.errors and finished_count == 0):
+                detail = (
+                    logger.errors[-1]
+                    if logger.errors
+                    else f"다운로드 중 오류가 발생했습니다. (코드: {ret_code})"
                 )
-            ret_code = ydl.download([url])
+                last_error_msg = detail
+                _cleanup_partial_files(tracked_files)
+                has_next = attempt_idx + 1 < len(client_attempts)
+                if has_next and (_should_retry_with_default(detail) or finished_count == 0):
+                    update_log("🔄 다른 유튜브 연결 방식으로 자동 재시도합니다...")
+                    continue
+                root.after(0, lambda d=detail: finish_download(False, d))
+                return
 
-        finished_count = progress_state["finished_count"]
-        if is_cancelled:
-            root.after(0, lambda: finish_download(False, "작업이 중지되었습니다."))
-        elif ret_code != 0 or (logger.errors and finished_count == 0):
-            detail = (
-                logger.errors[-1]
-                if logger.errors
-                else f"다운로드 중 오류가 발생했습니다. (코드: {ret_code})"
-            )
-            root.after(0, lambda d=detail: finish_download(False, d))
-        elif finished_count == 0:
-            root.after(
-                0,
-                lambda: finish_download(
-                    False, "다운로드된 파일이 없습니다. 링크나 네트워크 상태를 확인해주세요."
-                ),
-            )
-        elif logger.errors:
-            partial_msg = f"{final_msg} (일부 항목 {len(logger.errors)}건 실패)"
-            root.after(0, lambda m=partial_msg: finish_download(True, m))
-        else:
-            root.after(0, lambda m=final_msg: finish_download(True, m))
+            if finished_count == 0:
+                _cleanup_partial_files(tracked_files)
+                root.after(
+                    0,
+                    lambda: finish_download(
+                        False, "다운로드된 파일이 없습니다. 링크나 네트워크 상태를 확인해주세요."
+                    ),
+                )
+                return
 
-    except Exception as e:
-        error_msg = str(e)
-        if is_cancelled or "사용자에 의해" in error_msg:
-            root.after(
-                0,
-                lambda: finish_download(False, "⛔ 사용자가 작업을 중지했습니다."),
-            )
-        else:
+            if logger.errors:
+                partial_msg = f"{final_msg} (일부 항목 {len(logger.errors)}건 실패)"
+                root.after(0, lambda m=partial_msg: finish_download(True, m))
+            else:
+                root.after(0, lambda m=final_msg: finish_download(True, m))
+            return
+
+        except Exception as e:
+            error_msg = str(e)
+            last_error_msg = error_msg
+            _cleanup_partial_files(tracked_files)
+            if is_cancelled or "사용자에 의해" in error_msg:
+                root.after(
+                    0,
+                    lambda: finish_download(False, "⛔ 사용자가 작업을 중지했습니다."),
+                )
+                return
+
+            has_next = attempt_idx + 1 < len(client_attempts)
+            if has_next and _should_retry_with_default(error_msg):
+                update_log("🔄 다른 유튜브 연결 방식으로 자동 재시도합니다...")
+                continue
+
             root.after(0, lambda m=error_msg: finish_download(False, m))
+            return
+
+    if last_error_msg:
+        root.after(0, lambda m=last_error_msg: finish_download(False, m))
 
 
 def finish_download(success, message):
